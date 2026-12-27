@@ -1,20 +1,19 @@
-import os, random, sqlite3, time, unicodedata
+import os, random, time, unicodedata
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
+import psycopg
 from fastapi import FastAPI, Header, HTTPException, Depends, Body
 from fastapi.responses import PlainTextResponse
 
 KEY = os.environ["KEY"]
-DB = os.getenv("DB", "/data/box.db")
+DB = os.environ["DATABASE_URL"]
 
 def q(sql, args=()):
-    con = sqlite3.connect(DB)
-    with con:
-        rows = con.execute(sql, args).fetchall()
-    con.close()
-    return rows
+    with psycopg.connect(DB) as con:
+        cur = con.execute(sql, args)
+        return cur.fetchall() if cur.description else []
 
-q("CREATE TABLE IF NOT EXISTS msg(id INTEGER PRIMARY KEY, cat TEXT, body TEXT, shown REAL DEFAULT 0)")
+q("CREATE TABLE IF NOT EXISTS msg(id SERIAL PRIMARY KEY, cat TEXT, body TEXT, shown DOUBLE PRECISION DEFAULT 0)")
 
 q("CREATE TABLE IF NOT EXISTS special(md TEXT PRIMARY KEY)")
 q("CREATE TABLE IF NOT EXISTS start(id INTEGER PRIMARY KEY, day TEXT)")
@@ -34,7 +33,7 @@ def clean(s):  # the OLED font is ASCII only
 
 @app.get("/categories", response_class=PlainTextResponse)
 def categories():
-    special = q("SELECT 1 FROM special WHERE md=?", (today().strftime("%m-%d"),))
+    special = q("SELECT 1 FROM special WHERE md=%s", (today().strftime("%m-%d"),))
     cats = [r[0] for r in q("SELECT DISTINCT cat FROM msg ORDER BY cat")]
     if "secret" in cats:
         cats.remove("secret")
@@ -49,7 +48,7 @@ def days():
 
 @app.put("/start")
 def set_start(day: date = Body(embed=True)):
-    q("INSERT OR REPLACE INTO start VALUES(1,?)", (day.isoformat(),))
+    q("INSERT INTO start VALUES(1,%s) ON CONFLICT (id) DO UPDATE SET day=EXCLUDED.day", (day.isoformat(),))
     return {"ok": True}
 
 @app.post("/dates")
@@ -59,7 +58,7 @@ def add_dates(dates: list[str] = Body()):  # "MM-DD", repeats yearly
     except ValueError:
         raise HTTPException(422, "use MM-DD")
     for d in good:
-        q("INSERT OR IGNORE INTO special VALUES(?)", (d,))
+        q("INSERT INTO special VALUES(%s) ON CONFLICT DO NOTHING", (d,))
     return {"ok": True}
 
 @app.get("/dates")
@@ -68,17 +67,17 @@ def list_dates():
 
 @app.delete("/dates/{md}")
 def delete_date(md: str):
-    q("DELETE FROM special WHERE md=?", (md,))
+    q("DELETE FROM special WHERE md=%s", (md,))
     return {"ok": True}
 
 @app.get("/next", response_class=PlainTextResponse)
 def next_msg(c: str):
-    rows = q("SELECT id, body FROM msg WHERE cat=? ORDER BY shown, random()", (c,))
+    rows = q("SELECT id, body FROM msg WHERE cat=%s ORDER BY shown, random()", (c,))
     if not rows:
         raise HTTPException(404)
     # pick from the least recently shown half, so recent ones rest
     i, body = random.choice(rows[:max(1, len(rows) // 2)])
-    q("UPDATE msg SET shown=? WHERE id=?", (time.time(), i))
+    q("UPDATE msg SET shown=%s WHERE id=%s", (time.time(), i))
     return body
 
 @app.post("/messages")
@@ -86,7 +85,7 @@ def add(category: str = Body(), messages: list[str] = Body()):
     cat = clean(category).lower()[:19]
     for m in messages:
         if clean(m):
-            q("INSERT INTO msg(cat, body) VALUES(?,?)", (cat, clean(m)))
+            q("INSERT INTO msg(cat, body) VALUES(%s,%s)", (cat, clean(m)))
     return {"ok": True}
 
 @app.get("/messages")
@@ -95,5 +94,5 @@ def list_all():
 
 @app.delete("/messages/{mid}")
 def delete(mid: int):
-    q("DELETE FROM msg WHERE id=?", (mid,))
+    q("DELETE FROM msg WHERE id=%s", (mid,))
     return {"ok": True}
